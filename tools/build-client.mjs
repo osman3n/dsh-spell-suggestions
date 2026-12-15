@@ -5,7 +5,8 @@
  *   node tools/build-client.mjs       # every change
  *
  * The frequency list is embedded as one space-joined string; the curated typo
- * map and the technical allowlist are embedded as JSON.
+ * map and the technical allowlist are embedded as JSON. The context table is
+ * built separately by tools/prepare-context.py and embedded as newline text.
  */
 import { readFileSync, writeFileSync, existsSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -15,14 +16,20 @@ const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 const read = (relative) => readFileSync(join(ROOT, relative), "utf8");
 
 const wordsPath = join(ROOT, ".tmp", "words.json");
+const contextPath = join(ROOT, "src", "context.txt");
 if (!existsSync(wordsPath)) {
   console.error("missing .tmp/words.json — run `node tools/prepare-words.mjs` first");
+  process.exit(1);
+}
+if (!existsSync(contextPath)) {
+  console.error("missing src/context.txt — run `python tools/prepare-context.py` once");
   process.exit(1);
 }
 
 const corpus = JSON.parse(readFileSync(wordsPath, "utf8"));
 const typos = JSON.parse(read("src/typos.json"));
 const template = read("src/client.template.js");
+const context = read("src/context.txt").replace(/\r\n/g, "\n");
 
 const allowlist = read("src/allowlist.txt")
   .split(/\r?\n/)
@@ -64,6 +71,7 @@ const replacements = {
   __EXTRA__: JSON.stringify(extra.join(" ")),
   __DROP__: JSON.stringify(drop.join(" ")),
   __TYPOS__: JSON.stringify(typos),
+  __CONTEXT__: JSON.stringify(context),
 };
 
 let output = template;
@@ -92,6 +100,7 @@ console.log(
       extraWords: extra.length,
       droppedAsTypos: drop.length,
       typoPairs: Object.keys(typos).length,
+      contextPairs: context.split("\n").filter((line) => line.trim()).length,
       droppedSample: drop.slice(0, 20),
       extraSample: extra.slice(0, 10),
     },

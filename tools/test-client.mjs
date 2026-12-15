@@ -16,7 +16,7 @@ const NEEDLE = 'return { apply };';
 if (!source.includes(NEEDLE)) throw new Error("cannot find factory return statement");
 source = source.replace(
   NEEDLE,
-  "return { apply, __test: { suggestionsFor, dictionary, distance, fitMenuToViewport, menuRowContainer } };",
+  "return { apply, __test: { suggestionsFor, dictionary, distance, maxCostFor, parseContext, contextForText, contextFromComposer, fitMenuToViewport, menuRowContainer } };",
 );
 
 let captured = null;
@@ -48,7 +48,7 @@ const sandbox = {
     removeEventListener() {},
     activeElement: null,
   },
-  Node: { TEXT_NODE: 3 },
+  Node: { TEXT_NODE: 3, ELEMENT_NODE: 1 },
   InputEvent: class {},
   navigator: { clipboard: { readText: async () => "" } },
 };
@@ -118,6 +118,214 @@ check("resolve tolerates junk", Array.isArray(contributed.resolve(null)));
 
 const { suggestionsFor, dictionary } = exports.__test;
 check("dictionary loaded", dictionary.size > 25000, String(dictionary.size));
+
+const { parseContext } = exports.__test;
+const parsed = parseContext("email address 10\nred dress 7\nzero pair 0\nbad\nEmail Address 3\nx y 11\n");
+check(
+  "context table parses scored pairs",
+  parsed && typeof parsed.get === "function" && parsed.size === 2,
+  String(parsed && parsed.size),
+);
+check("context table keeps email address", parsed.get("email address") === 10, String(parsed.get("email address")));
+check("context table keeps red dress", parsed.get("red dress") === 7, String(parsed.get("red dress")));
+check(
+  "context parser rejects malformed lines",
+  !parsed.has("zero pair") && !parsed.has("x y") && !parsed.has("Email Address"),
+);
+check("context parser tolerates missing data", parseContext(undefined).size === 0 && parseContext("").size === 0);
+
+const { distance, maxCostFor } = exports.__test;
+check("keyboard-neighbour substitution costs 6", distance("form", "dorm", 35) === 6, String(distance("form", "dorm", 35)));
+check("vowel substitution costs 8", distance("form", "farm", 35) === 8, String(distance("form", "farm", 35)));
+check("transposition costs 7", distance("from", "form", 35) === 7, String(distance("from", "form", 35)));
+check(
+  "doubled-letter insertions are discounted",
+  distance("adres", "address", 35) === 8,
+  String(distance("adres", "address", 35)),
+);
+check(
+  "length thresholds",
+  maxCostFor(4) === 20 && maxCostFor(5) === 25 && maxCostFor(7) === 25 && maxCostFor(8) === 35,
+);
+
+const hardCases = [
+  ["sucssuful", "successful"],
+  ["dissapoiting", "disappointing"],
+  ["unessasarily", "unnecessarily"],
+  ["avaiblity", "availability"],
+  ["ineffiect", "inefficient"],
+  ["acquantences", "acquaintances"],
+];
+console.log("hard word       -> suggestions");
+for (const [word, expected] of hardCases) {
+  const list = suggestionsFor(word);
+  console.log(`${word.padEnd(15)} -> ${list.join(", ")}`);
+  check(
+    `hard suggestion for ${word}`,
+    list.includes(expected),
+    "expected " + expected + ", got " + JSON.stringify(list),
+  );
+}
+const adresWords = suggestionsFor("adres");
+check(
+  "word-only adres starts with acres, dares, address",
+  adresWords[0] === "acres" && adresWords[1] === "dares" && adresWords[2] === "address",
+  JSON.stringify(adresWords),
+);
+
+const bare = suggestionsFor("adres");
+const emailOnly = suggestionsFor("adres", { prev: "email" });
+check("email context puts address first", emailOnly[0] === "address", JSON.stringify(emailOnly));
+check(
+  "context only reorders word-only candidates",
+  emailOnly.length === bare.length && emailOnly.every((item) => bare.includes(item)),
+  JSON.stringify({ bare, emailOnly }),
+);
+const unmatched = suggestionsFor("adres", { prev: "please", next: "this" });
+check("unmatched context equals word-only order", unmatched.join(",") === bare.join(","), JSON.stringify(unmatched));
+check(
+  "context with both sides ranks address",
+  suggestionsFor("adres", { prev: "email", next: "is" })[0] === "address",
+  JSON.stringify(suggestionsFor("adres", { prev: "email", next: "is" })),
+);
+check(
+  "red dres ranks dress first",
+  suggestionsFor("dres", { prev: "red" })[0] === "dress",
+  JSON.stringify(suggestionsFor("dres", { prev: "red" })),
+);
+check("word-only dres still ranks dress first", suggestionsFor("dres")[0] === "dress", JSON.stringify(suggestionsFor("dres")));
+check(
+  "curated which stays first with context",
+  suggestionsFor("wich", { prev: "which" })[0] === "which",
+  JSON.stringify(suggestionsFor("wich", { prev: "which" })),
+);
+check(
+  "curated which stays first without context",
+  suggestionsFor("wich")[0] === "which",
+  JSON.stringify(suggestionsFor("wich")),
+);
+check(
+  "context input is normalized",
+  suggestionsFor("Adres", { prev: "Email" })[0] === "Address",
+  JSON.stringify(suggestionsFor("Adres", { prev: "Email" })),
+);
+check(
+  "unknown context words are ignored",
+  suggestionsFor("adres", { prev: "zzzq", next: "qqqz" }).join(",") === bare.join(","),
+);
+const withContext = suggestionsFor("sucssuful", { prev: "email", next: "address" });
+const withoutContext = suggestionsFor("sucssuful");
+check(
+  "context never creates candidates",
+  withContext.length === withoutContext.length && withContext.every((item) => withoutContext.includes(item)),
+  JSON.stringify({ withContext, withoutContext }),
+);
+check(
+  "word-only scoring is deterministic",
+  JSON.stringify(suggestionsFor("adres")) === JSON.stringify(suggestionsFor("adres", undefined)),
+);
+
+const { contextForText, contextFromComposer } = exports.__test;
+
+const text1 = "Please email adres this now";
+const start1 = text1.indexOf("adres");
+const ctx1 = contextForText(text1, start1, start1 + 5);
+check("context finds the previous word", ctx1.prev === "email", JSON.stringify(ctx1));
+check("context finds the next word", ctx1.next === "this", JSON.stringify(ctx1));
+
+const text2 = "Email, adres, now";
+const start2 = text2.indexOf("adres");
+const ctx2 = contextForText(text2, start2, start2 + 5);
+check(
+  "context ignores punctuation and case",
+  ctx2.prev === "email" && ctx2.next === "now",
+  JSON.stringify(ctx2),
+);
+
+const text3 = "I don\u2019t adres it";
+const start3 = text3.indexOf("adres");
+const ctx3 = contextForText(text3, start3, start3 + 5);
+check(
+  "context keeps apostrophe words normalized",
+  ctx3.prev === "don't" && ctx3.next === "it",
+  JSON.stringify(ctx3),
+);
+
+const text4 = "email\nadres\nthis";
+const start4 = text4.indexOf("adres");
+const ctx4 = contextForText(text4, start4, start4 + 5);
+check(
+  "context does not cross line boundaries",
+  ctx4.prev === undefined && ctx4.next === undefined,
+  JSON.stringify(ctx4),
+);
+
+const text5 = "email adres\nthis";
+const start5 = text5.indexOf("adres");
+const ctx5 = contextForText(text5, start5, start5 + 5);
+check(
+  "context stops the next word at a newline",
+  ctx5.prev === "email" && ctx5.next === undefined,
+  JSON.stringify(ctx5),
+);
+
+const text6 = "email\nadres this";
+const start6 = text6.indexOf("adres");
+const ctx6 = contextForText(text6, start6, start6 + 5);
+check(
+  "context stops the previous word at a newline",
+  ctx6.prev === undefined && ctx6.next === "this",
+  JSON.stringify(ctx6),
+);
+
+const contextTextNode = (data) => ({ nodeType: 3, data, childNodes: [], parentElement: null });
+const contextElement = (tagName, children = []) => {
+  const element = { nodeType: 1, tagName, childNodes: children, parentElement: null };
+  for (const child of children) child.parentElement = element;
+  return element;
+};
+
+const adresNode = contextTextNode("adres");
+const inlineParagraph = contextElement("P", [
+  contextTextNode("Please email "),
+  contextElement("SPAN", [adresNode]),
+  contextTextNode(" this"),
+]);
+const inlineRoot = contextElement("DIV", [inlineParagraph]);
+const inline = contextFromComposer(inlineRoot, adresNode, 0, 5);
+check(
+  "composer context reads inline siblings",
+  inline.prev === "email" && inline.next === "this",
+  JSON.stringify(inline),
+);
+
+const adresParagraph = contextElement("P", [contextTextNode("adres")]);
+const paragraphRoot = contextElement("DIV", [
+  contextElement("P", [contextTextNode("email")]),
+  adresParagraph,
+  contextElement("P", [contextTextNode("this")]),
+]);
+const isolated = contextFromComposer(paragraphRoot, adresParagraph.childNodes[0], 0, 5);
+check(
+  "composer context stays in its own paragraph",
+  isolated.prev === undefined && isolated.next === undefined,
+  JSON.stringify(isolated),
+);
+
+const brParagraph = contextElement("P", [
+  contextTextNode("email"),
+  contextElement("BR"),
+  contextTextNode("adres"),
+  contextElement("BR"),
+  contextTextNode("this"),
+]);
+const brRoot = contextElement("DIV", [brParagraph]);
+const br = contextFromComposer(brRoot, brParagraph.childNodes[2], 0, 5);
+check(
+  "composer context stops at line breaks",
+  br.prev === undefined && br.next === undefined,
+  JSON.stringify(br),
+);
 
 const cases = [
   ["recieve", "receive"],
@@ -215,6 +423,20 @@ const tinyRoom = fakeMenu({ top: 280, height: 600, right: 900 });
 fitMenuToViewport(tinyRoom.menu);
 check("fit pins a menu with no room below it", tinyRoom.menu.style.top === "8px", tinyRoom.menu.style.top);
 check("fit pulls a menu back inside the window", tinyRoom.menu.style.left === "592px", tinyRoom.menu.style.left);
+
+check("suggestion engine makes no network calls", !/\bfetch\s*\(|XMLHttpRequest|WebSocket/.test(source));
+
+const timings = [];
+for (let i = 0; i < 3; i += 1) suggestionsFor("adres", { prev: "email" });
+for (let i = 0; i < 25; i += 1) {
+  const started = process.hrtime.bigint();
+  suggestionsFor("adres", { prev: "email" });
+  timings.push(Number(process.hrtime.bigint() - started) / 1e6);
+}
+timings.sort((a, b) => a - b);
+const median = timings[Math.floor(timings.length / 2)];
+console.log(`median context suggestion time: ${median.toFixed(2)} ms`);
+check("median context suggestion under 50 ms", median < 50, `${median.toFixed(2)} ms`);
 
 
 if (problems.length) {

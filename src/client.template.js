@@ -15,9 +15,9 @@ window.__ModuleLoader__.load({
      * listener only claims events whose target sits inside the composer.
      */
 
-    /** Suggestion candidates are ranked by edit distance, then corpus rank. */
+    /** Suggestion candidates are ranked by weighted edit cost, context, prefix, then corpus rank. */
     const MAX_SUGGESTIONS = 5;
-    const MAX_DISTANCE = 2;
+    const MAX_LENGTH_GAP = 4;
     /** Words the user explicitly accepted from this menu. */
     const USER_WORDS_KEY = "dsh.spell-suggestions.user-words";
     /** Where the same list lived before the package was renamed. */
@@ -30,15 +30,37 @@ window.__ModuleLoader__.load({
     const MENU_OWNED_ATTR = "data-spell-suggestions-menu";
 
     // ---------------------------------------------------------------------
-    // Word data. The build step replaces these four placeholders with the
-    // contents of tools/prepare-words.mjs plus src/*.txt|json.
+    // Word data. The build step replaces these five placeholders with the
+    // contents of tools/prepare-words.mjs plus src/*.txt|json, and with the
+    // prebuilt context table from tools/prepare-context.py.
     // ---------------------------------------------------------------------
     const CORPUS = __WORDS__.split(" ");
     const EXTRA = __EXTRA__.split(" ");
     const DROP = __DROP__.split(" ");
     const TYPOS = __TYPOS__;
+    const CONTEXT_TEXT = __CONTEXT__;
 
     const DROP_SET = new Set(DROP);
+
+    /**
+     * Parse the prebuilt "left right score" rows without letting one malformed
+     * line take down the whole menu.
+     */
+    function parseContext(text) {
+      const scores = new Map();
+      if (typeof text !== "string" || !text) return scores;
+      const pair = /^[a-z]+(?:'[a-z]+)? [a-z]+(?:'[a-z]+)?$/;
+      for (const rawLine of text.split(/\r?\n/)) {
+        const fields = rawLine.trim().split(/\s+/);
+        if (fields.length !== 3) continue;
+        const key = fields[0] + " " + fields[1];
+        if (!pair.test(key) || !/^(?:[1-9]|10)$/.test(fields[2])) continue;
+        if (!scores.has(key)) scores.set(key, Number(fields[2]));
+      }
+      return scores;
+    }
+
+    const contextScores = parseContext(CONTEXT_TEXT);
 
     // ---------------------------------------------------------------------
     // Locale
@@ -153,6 +175,82 @@ window.__ModuleLoader__.load({
       return target;
     }
 
+    const BLOCK_TAGS = new Set([
+      "P",
+      "DIV",
+      "LI",
+      "BLOCKQUOTE",
+      "PRE",
+      "H1",
+      "H2",
+      "H3",
+      "H4",
+      "H5",
+      "H6",
+    ]);
+
+    /**
+     * Return the word immediately before and after [start,end), without crossing
+     * a paragraph or line boundary. Punctuation is skipped; tokens are normalized.
+     */
+    function contextForText(text, start, end) {
+      if (typeof text !== "string") return {};
+      const lower = normalizeCase(text);
+      const from = Math.max(0, Math.min(lower.length, Number.isFinite(start) ? Math.floor(start) : 0));
+      const to = Math.max(from, Math.min(lower.length, Number.isFinite(end) ? Math.floor(end) : from));
+      const lineStart = lower.lastIndexOf("\n", Math.max(0, from - 1)) + 1;
+      const newline = lower.indexOf("\n", to);
+      const lineEnd = newline < 0 ? lower.length : newline;
+      const before = lower.slice(lineStart, from);
+      const after = lower.slice(to, lineEnd);
+      const token = /[a-z]+(?:'[a-z]+)?/g;
+      let prev;
+      let next;
+      let match;
+      while ((match = token.exec(before))) prev = match[0];
+      token.lastIndex = 0;
+      match = token.exec(after);
+      if (match) next = match[0];
+      return { prev, next };
+    }
+
+    function paragraphFor(node, root) {
+      let current = node.nodeType === Node.ELEMENT_NODE ? node : node.parentElement;
+      while (current && current !== root) {
+        if (BLOCK_TAGS.has(current.tagName)) return current;
+        current = current.parentElement;
+      }
+      return root;
+    }
+
+    /** Read the surrounding words from the misspelled word's own paragraph. */
+    function contextFromComposer(root, node, start, end) {
+      const block = paragraphFor(node, root);
+      if (!block) return {};
+      let text = "";
+      let base = -1;
+      const walk = (current) => {
+        if (current.nodeType === Node.TEXT_NODE) {
+          if (current === node) base = text.length;
+          text += current.data || "";
+          return;
+        }
+        if (current.nodeType !== Node.ELEMENT_NODE) return;
+        if (current.tagName === "BR") {
+          text += "\n";
+          return;
+        }
+        const blockChild = current !== block && BLOCK_TAGS.has(current.tagName);
+        if (blockChild) text += "\n";
+        const children = current.childNodes || [];
+        for (let i = 0; i < children.length; i += 1) walk(children[i]);
+        if (blockChild) text += "\n";
+      };
+      walk(block);
+      if (base < 0) return {};
+      return contextForText(text, base + start, base + end);
+    }
+
     // Rows are recycled between lookups: a right-click may compare this word
     // against thousands of candidates, and per-call allocation dominated the
     // cost of that scan.
@@ -160,11 +258,69 @@ window.__ModuleLoader__.load({
     let scratchB = new Int32Array(64);
     let scratchC = new Int32Array(64);
 
-    /** Optimal string alignment distance, bailing out above `max`. */
+    const KEYBOARD_ROWS = ["qwertyuiop", "asdfghjkl", "zxcvbnm"];
+    const KEYBOARD_OFFSETS = [
+      [0, 1],
+      [0, -1],
+      [1, -1],
+      [1, 0],
+      [1, 1],
+      [-1, -1],
+      [-1, 0],
+      [-1, 1],
+    ];
+    const KEYBOARD_NEIGHBORS = new Set();
+    for (let row = 0; row < KEYBOARD_ROWS.length; row += 1) {
+      for (let col = 0; col < KEYBOARD_ROWS[row].length; col += 1) {
+        const ch = KEYBOARD_ROWS[row][col];
+        for (const [dRow, dCol] of KEYBOARD_OFFSETS) {
+          const line = KEYBOARD_ROWS[row + dRow];
+          if (line && line[col + dCol]) KEYBOARD_NEIGHBORS.add(ch + line[col + dCol]);
+        }
+      }
+    }
+
+    // char-code pair -> substitution cost; 128 covers ASCII, with 10 as fallback.
+    const SUBSTITUTION = new Uint8Array(128 * 128).fill(10);
+    for (let i = 0; i < 128; i += 1) SUBSTITUTION[i * 128 + i] = 0;
+    for (const vowel of "aeiouy") {
+      for (const other of "aeiouy") {
+        if (vowel !== other) {
+          SUBSTITUTION[vowel.charCodeAt(0) * 128 + other.charCodeAt(0)] = 8;
+        }
+      }
+    }
+    for (const pair of KEYBOARD_NEIGHBORS) {
+      const a = pair.charCodeAt(0);
+      const b = pair.charCodeAt(1);
+      SUBSTITUTION[a * 128 + b] = 6;
+      SUBSTITUTION[b * 128 + a] = 6;
+    }
+
+    /** ASCII substitution cost; non-ASCII code units use the ordinary cost. */
+    function substitutionCost(a, b) {
+      if (a === b) return 0;
+      return a < 128 && b < 128 ? SUBSTITUTION[a * 128 + b] : 10;
+    }
+
+    function maxCostFor(length) {
+      if (length <= 4) return 20;
+      if (length <= 7) return 25;
+      return 35;
+    }
+
+    function sharedPrefix(a, b) {
+      const limit = Math.min(a.length, b.length);
+      let i = 0;
+      while (i < limit && a.charCodeAt(i) === b.charCodeAt(i)) i += 1;
+      return i;
+    }
+
+    /** Weighted optimal string alignment distance, bailing out above `max`. */
     function distance(a, b, max) {
       const al = a.length;
       const bl = b.length;
-      if (Math.abs(al - bl) > max) return max + 1;
+      if (Math.abs(al - bl) * 4 > max) return max + 1;
       if (a === b) return 0;
       if (bl + 1 > scratchA.length) {
         const size = Math.max(bl + 1, 64) * 2;
@@ -175,22 +331,30 @@ window.__ModuleLoader__.load({
       let prev2 = scratchC;
       let prev = scratchA;
       let cur = scratchB;
-      for (let j = 0; j <= bl; j += 1) prev[j] = j;
+
+      prev[0] = 0;
+      for (let j = 1; j <= bl; j += 1) {
+        const duplicate = j > 1 && b.charCodeAt(j - 2) === b.charCodeAt(j - 1);
+        prev[j] = prev[j - 1] + (duplicate ? 4 : 8);
+      }
+
       for (let i = 1; i <= al; i += 1) {
-        cur[0] = i;
-        let rowMin = i;
         const ai = a.charCodeAt(i - 1);
         const ai2 = i > 1 ? a.charCodeAt(i - 2) : -1;
+        cur[0] = prev[0] + (i > 1 && ai2 === ai ? 4 : 8);
+        let rowMin = cur[0];
         for (let j = 1; j <= bl; j += 1) {
           const bj = b.charCodeAt(j - 1);
-          const cost = ai === bj ? 0 : 1;
-          let value = prev[j] + 1;
-          const insertion = cur[j - 1] + 1;
+          const bj2 = j > 1 ? b.charCodeAt(j - 2) : -1;
+          const deleteCost = i > 1 && ai2 === ai ? 4 : 8;
+          const insertCost = j > 1 && bj2 === bj ? 4 : 8;
+          let value = prev[j] + deleteCost;
+          const insertion = cur[j - 1] + insertCost;
           if (insertion < value) value = insertion;
-          const diagonal = prev[j - 1] + cost;
+          const diagonal = prev[j - 1] + substitutionCost(ai, bj);
           if (diagonal < value) value = diagonal;
-          if (i > 1 && j > 1 && ai === b.charCodeAt(j - 2) && ai2 === bj) {
-            const transposed = prev2[j - 2] + 1;
+          if (i > 1 && j > 1 && ai === bj2 && ai2 === bj && ai !== bj) {
+            const transposed = prev2[j - 2] + 7;
             if (transposed < value) value = transposed;
           }
           cur[j] = value;
@@ -205,8 +369,18 @@ window.__ModuleLoader__.load({
       return prev[bl];
     }
 
-    function suggestionsFor(word) {
+    function contextBonus(candidate, prev, next) {
+      let bonus = 0;
+      if (prev) bonus += (contextScores.get(prev + " " + candidate) || 0) * 0.5;
+      if (next) bonus += (contextScores.get(candidate + " " + next) || 0) * 0.4;
+      return Math.min(7, bonus);
+    }
+
+    function suggestionsFor(word, context = {}) {
       const lower = normalizeCase(word);
+      const input = context && typeof context === "object" ? context : {};
+      const prev = typeof input.prev === "string" ? normalizeCase(input.prev) : "";
+      const next = typeof input.next === "string" ? normalizeCase(input.next) : "";
       const found = [];
       const seen = new Set([lower]);
 
@@ -222,27 +396,45 @@ window.__ModuleLoader__.load({
       const direct = TYPOS[lower];
       if (direct) push(direct, true);
 
-      // 2. Ordinary edit-distance candidates.
+      // 2. Weighted edit-distance candidates, reordered by context and ties.
       if (found.length < MAX_SUGGESTIONS) {
+        const maxCost = maxCostFor(lower.length);
         const mask = letterMask(lower);
-        // Two edits remove at most two distinct letters, so a candidate that
-        // is missing more than that from our letter set cannot be within range.
-        const needed = popcount(mask) - MAX_DISTANCE;
+        // Each distinct input letter missing from the candidate needs at least one
+        // deletion, and the cheapest deletion is the duplicate-letter cost (4).
+        const maxMissing = Math.floor(maxCost / 4);
         const candidates = [];
-        for (let length = lower.length - MAX_DISTANCE; length <= lower.length + MAX_DISTANCE; length += 1) {
+        const minLength = Math.max(1, lower.length - MAX_LENGTH_GAP);
+        const maxLength = lower.length + MAX_LENGTH_GAP;
+        for (let length = minLength; length <= maxLength; length += 1) {
           const bucket = byLength.get(length);
           if (!bucket) continue;
           for (let i = 0; i < bucket.length; i += 1) {
             const entry = bucket[i];
-            if (needed > 1 && popcount(mask & entry.mask) < needed) continue;
-            const d = distance(lower, entry.word, MAX_DISTANCE);
-            if (d <= MAX_DISTANCE) candidates.push([d, entry.rank, entry.word]);
+            if (popcount(mask & ~entry.mask) > maxMissing) continue;
+            const d = distance(lower, entry.word, maxCost);
+            if (d > maxCost) continue;
+            const bonus = contextBonus(entry.word, prev, next);
+            candidates.push({
+              word: entry.word,
+              cost: d,
+              adjusted: d - bonus,
+              prefix: sharedPrefix(lower, entry.word),
+              rank: entry.rank,
+            });
           }
         }
-        candidates.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
-        for (const [, , candidate] of candidates) {
+        candidates.sort(
+          (a, b) =>
+            a.adjusted - b.adjusted ||
+            a.cost - b.cost ||
+            b.prefix - a.prefix ||
+            a.rank - b.rank ||
+            (a.word < b.word ? -1 : a.word > b.word ? 1 : 0),
+        );
+        for (const candidate of candidates) {
           if (found.length >= MAX_SUGGESTIONS) break;
-          push(candidate);
+          push(candidate.word);
         }
       }
 
@@ -676,6 +868,7 @@ window.__ModuleLoader__.load({
         const selection = window.getSelection();
         const savedRange = selection && selection.rangeCount > 0 ? selection.getRangeAt(0).cloneRange() : null;
         const absStart = absoluteOffset(root, point.node, found.start);
+        const context = contextFromComposer(root, point.node, found.start, found.end);
         const session = {
           token: nextToken += 1,
           root,
@@ -686,6 +879,7 @@ window.__ModuleLoader__.load({
           absStart: absStart < 0 ? found.start : absStart,
           caret: Math.min(Math.max(point.offset, found.start), found.end),
           savedRange,
+          context,
         };
         remember(session);
 
@@ -707,7 +901,7 @@ window.__ModuleLoader__.load({
         const actions = [];
 
         if (!known) {
-          const suggestions = suggestionsFor(session.word);
+          const suggestions = suggestionsFor(session.word, session.context);
           if (suggestions.length === 0) {
             actions.push({ id: "none", label: t("suggestion.unknown"), disabled: true });
           } else {

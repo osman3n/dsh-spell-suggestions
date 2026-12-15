@@ -117,8 +117,10 @@ of the way.
 | `index.js` | Host half — a no-op, kept so the package loads cleanly |
 | `client.js` | The built browser bundle (no dependencies, one file) |
 | `src/client.template.js` | The authored source the bundle is built from |
-| `tools/build-client.mjs` | Inlines the word list and typo map into `client.js` |
+| `tools/build-client.mjs` | Inlines the word list, typo map and context table into `client.js` |
 | `tools/test-client.mjs` | Behaviour tests, no DOM required |
+| `tools/prepare-context.py` | Builds the committed context table from the Tatoeba corpus |
+| `src/context.txt` | The committed context-association table (`left right score`) |
 | `tools/make-figures.py` | Composes the screenshots above from captured frames |
 | `locale/en.json`, `locale/zh.json` | Copy for every label |
 
@@ -132,6 +134,21 @@ node tools/test-client.mjs
 
 The build is reproducible: running it twice produces byte-identical output.
 
+### Context data
+
+The DSH client re-ranks edit-distance candidates using aggregate word-pair scores
+in `src/context.txt`. They are derived from the [Tatoeba](https://tatoeba.org/)
+English sentence export (`eng_sentences.tsv.bz2`, downloaded 2026-12-15 from
+<https://downloads.tatoeba.org/exports/per_language/eng/eng_sentences.tsv.bz2>).
+Tatoeba sentences are CC BY 2.0 FR by default, with attribution to Tatoeba
+contributors (<https://tatoeba.org/en/terms_of_use>). Only aggregate scores are
+shipped, not sentences.
+
+Regenerating the table is a maintenance action, not part of normal builds:
+download the export to `.tmp/eng_sentences.tsv.bz2`, run
+`node tools/prepare-words.mjs`, then `python tools/prepare-context.py`.
+Normal DSH builds and tests need no Python and no network access.
+
 ## Dictionary
 
 Roughly 30,000 words, built from the
@@ -142,7 +159,7 @@ still look like mistakes.
 
 ## Limits
 
-- Suggestions are capped at five, and at edit distance 2.
+- DSH suggestions are capped at five and ranked by weighted edit cost with optional context re-ranking.
 - The composer is a Lexical editor, so the plugin edits its text nodes rather
   than setting `value` on a field.
 - The dictionary ships inside `client.js`; adding a lot of words means a rebuild.
